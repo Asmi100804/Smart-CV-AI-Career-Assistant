@@ -49,7 +49,11 @@ export async function generateGroqJsonContent({
           model,
           messages: [{ role: "user", content: prompt }],
           response_format: { type: "json_object" },
-        });
+          temperature: 0.3,
+          // reasoning tokens count toward this limit, so keep it generous or the JSON gets cut off
+          max_completion_tokens: 8000,
+          reasoning_effort: "low",
+        } as any);
 
         const content = response.choices[0]?.message?.content?.trim();
         if (!content) {

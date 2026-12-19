@@ -3,6 +3,7 @@ import type { CareerRoadmap } from "~/types/roadmap";
 export async function requestCareerRoadmap(payload: {
   parsedResumeData: unknown;
   targetRole: string;
+  resumeText?: string;
 }): Promise<CareerRoadmap> {
   const response = await fetch("/api/career-roadmap", {
     method: "POST",

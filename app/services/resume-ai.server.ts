@@ -1,4 +1,4 @@
-import { generateGroqJsonContent } from "~/services/groq.server";
+import { generateGroqJsonContent, FALLBACK_GROQ_MODEL } from "~/services/groq.server";
 
 export interface CareerRoadmapResponse {
   skill_gap_analysis: {
@@ -234,74 +234,148 @@ const normalizeRoadmapResponse = (data: any, parsedResumeData?: unknown): Career
   };
 };
 
-export async function generateResumeAnalysis(resumeText: string, jobTitle: string, jobDescription: string) {
-  const prompt = `You are an expert ATS recruiter and resume coach. Analyze the resume for the given role.
-Return STRICT JSON and no markdown.
+const hasText = (v: unknown) => typeof v === "string" && v.trim().length > 0;
 
-Job Title: ${jobTitle}
-Job Description: ${jobDescription}
-Resume Text:\n${resumeText}
+/** An analysis is "complete" only if the model really filled the detailed sections. */
+const isAnalysisComplete = (a: ResumeAnalysisResponse) =>
+  [a.toneAndStyle, a.content, a.structure, a.skills].every(
+    (c) => c.score > 0 && c.tips.some((t) => hasText(t.tip))
+  ) &&
+  a.strengths.length > 0 &&
+  a.weaknesses.length > 0 &&
+  a.missingKeywords.length > 0 &&
+  a.readabilityClarityScore > 0 &&
+  a.parsedResumeData.skills.length > 0;
 
-Return this shape exactly:
+/** Cheap deterministic fallback: read the "Skills" section straight from the PDF text. */
+const extractSkillsFromText = (text: string): string[] => {
+  const m = text.match(/\bSKILLS?\b[^\n]*\n([\s\S]*?)(?:\n\s*(?:EXPERIENCE|PROJECTS|EDUCATION|CERTIFICATIONS?|ACHIEVEMENTS)\b|$)/i);
+  if (!m) return [];
+  return dedupeCaseInsensitive(
+    m[1]
+      .split("\n")
+      .map((line) => line.replace(/^[^:]{1,40}:/, "")) // drop "Frontend:" style labels
+      .join(",")
+      .split(/[,|•·]/)
+      .map((x) => x.trim())
+      .filter((x) => x.length > 0 && x.length < 40)
+  );
+};
+
+const buildAnalysisPrompt = (resumeText: string, jobTitle: string, jobDescription: string) => `You are an expert ATS recruiter and resume coach.
+Analyze the resume below against the target role and return ONE JSON object (no markdown, no commentary).
+
+TARGET ROLE: ${jobTitle}
+JOB DESCRIPTION:
+${jobDescription}
+
+RESUME TEXT:
+${resumeText}
+
+SCORING RULES
+- Every score is an integer from 1 to 100. NEVER output 0 for a score; judge each category on its own merit.
+- overallScore = rounded average of toneAndStyle, content, structure, skills and ATS scores.
+- toneAndStyle: professional wording, action verbs, consistency. content: relevance and depth of experience/projects. structure: sections, ordering, length, formatting. skills: match with the job description.
+- readabilityClarityScore: how easy the resume is to scan and understand.
+
+COMPLETENESS RULES (all mandatory)
+- ATS.tips: 3-5 items. Each of toneAndStyle/content/structure/skills: 3-4 tips, each with a non-empty "tip" and "explanation".
+- strengths: 3-5 strings. weaknesses: 3-5 strings. impactAnalysis: 3-5 strings. missingKeywords: 4-8 keywords found in the job description but absent from the resume.
+- parsedResumeData must list EVERYTHING that is actually written in the resume (copy skills exactly as written, do not invent any). skills must contain every individual skill/technology named in the resume.
+- Use only information present in the resume. "type" is either "good" or "improve".
+
+OUTPUT FORMAT (the values below are examples of the format only, replace them with your own analysis):
 {
-  "overallScore": 0,
-  "ATS": {"score": 0, "tips": [{"type": "good|improve", "tip": ""}]},
-  "toneAndStyle": {"score": 0, "tips": [{"type": "good|improve", "tip": "", "explanation": ""}]},
-  "content": {"score": 0, "tips": [{"type": "good|improve", "tip": "", "explanation": ""}]},
-  "structure": {"score": 0, "tips": [{"type": "good|improve", "tip": "", "explanation": ""}]},
-  "skills": {"score": 0, "tips": [{"type": "good|improve", "tip": "", "explanation": ""}]},
-  "strengths": [""],
-  "weaknesses": [""],
-  "missingKeywords": [""],
-  "impactAnalysis": [""],
-  "readabilityClarityScore": 0,
+  "overallScore": 74,
+  "ATS": {"score": 78, "tips": [{"type": "good", "tip": "Uses standard section headings"}]},
+  "toneAndStyle": {"score": 72, "tips": [{"type": "improve", "tip": "Short tip", "explanation": "One or two sentences why and how"}]},
+  "content": {"score": 70, "tips": [{"type": "improve", "tip": "Short tip", "explanation": "Why and how"}]},
+  "structure": {"score": 80, "tips": [{"type": "good", "tip": "Short tip", "explanation": "Why"}]},
+  "skills": {"score": 68, "tips": [{"type": "improve", "tip": "Short tip", "explanation": "Why and how"}]},
+  "strengths": ["Strength 1", "Strength 2", "Strength 3"],
+  "weaknesses": ["Weakness 1", "Weakness 2", "Weakness 3"],
+  "missingKeywords": ["Docker", "AWS", "CI/CD", "Unit Testing"],
+  "impactAnalysis": ["Observation about quantified impact"],
+  "readabilityClarityScore": 76,
   "parsedResumeData": {
-    "skills": [""],
-    "experience": [""],
-    "education": [""],
-    "projects": [""],
-    "certifications": [""]
+    "skills": ["React", "Node.js"],
+    "experience": ["Role at Company (dates): short summary"],
+    "education": ["Degree, Institute (years)"],
+    "projects": ["Project name: short summary"],
+    "certifications": ["Certification name"]
   }
+}`;
+
+export async function generateResumeAnalysis(resumeText: string, jobTitle: string, jobDescription: string) {
+  const prompt = buildAnalysisPrompt(resumeText, jobTitle, jobDescription);
+  const attempts = [
+    { primaryModel: undefined as string | undefined },
+    { primaryModel: undefined as string | undefined },
+    { primaryModel: FALLBACK_GROQ_MODEL }, // last try with the bigger model
+  ];
+
+  let best: ResumeAnalysisResponse | null = null;
+
+  for (const attempt of attempts) {
+    try {
+      const rawText = await generateGroqJsonContent({ prompt, primaryModel: attempt.primaryModel });
+      const parsed = safeJsonParse(rawText);
+      if (!parsed) continue;
+
+      // Some models wrap everything in {"feedback": {...}} or {"analysis": {...}}
+      const root = parsed.feedback ?? parsed.analysis ?? parsed;
+      const normalized = normalizeAnalysis(root);
+      console.log("[resume-analysis] raw keys:", Object.keys(root));
+
+      if (!best || isAnalysisComplete(normalized)) best = normalized;
+      if (isAnalysisComplete(normalized)) break;
+      console.warn("[resume-analysis] incomplete response, retrying...");
+    } catch (err) {
+      console.error("[resume-analysis] attempt failed:", err);
+    }
+  }
+
+  if (!best) {
+    throw new Error("The AI returned an invalid response for resume analysis. Please try again.");
+  }
+
+  // Never leave parsed skills empty: fall back to the Skills section of the PDF text.
+  if (best.parsedResumeData.skills.length === 0) {
+    best.parsedResumeData.skills = extractSkillsFromText(resumeText);
+  }
+
+  return best;
 }
 
-Rules:
-- Scores must be integers in [0,100].
-- Include 4-8 missingKeywords.
-- impactAnalysis should focus on measurable achievements and quantified impact.
-- Keep tips concise and actionable.
-`;
-
-  const rawText = await generateGroqJsonContent({ prompt });
-  const parsed = safeJsonParse(rawText);
-
-  if (!parsed) {
-    throw new Error("Groq returned non-JSON content for resume analysis.");
-  }
-
-  return normalizeAnalysis(parsed);
-}
-
-export async function generateCareerRoadmap(parsedResumeData: unknown, targetRole: string) {
+export async function generateCareerRoadmap(
+  parsedResumeData: unknown,
+  targetRole: string,
+  resumeText?: string
+) {
   const prompt = `You are an expert AI career mentor.
-Create a detailed improvement roadmap for ${targetRole}.
+Create a detailed improvement roadmap for the target role: ${targetRole}.
 
-Parsed resume data:\n${JSON.stringify(parsedResumeData, null, 2)}
+CANDIDATE RESUME DATA (parsed):
+${JSON.stringify(parsedResumeData, null, 2)}
 
-Return STRICT JSON only in this shape:
-{
-  "skill_gap_analysis": {"matched_skills": [""], "missing_skills": [""]},
-  "learning_roadmap": [{"skill": "", "why_needed": "", "resources": [""], "practice_projects": [""], "severity": "high|medium|low"}],
-  "recommended_projects": [""],
-  "certifications": [""],
-  "timeline_plan": {"30_days": [""], "60_days": [""], "90_days": [""]},
-  "overall_readiness_score": "0%"
-}
-
+${resumeText ? `FULL RESUME TEXT:\n${resumeText}\n` : ""}
 Rules:
-- The timeline must be a personalized 30-60-90 day plan.
-- Mention learning resources and project ideas for each major skill gap.
-- Include certifications aligned with ${targetRole}.
-`;
+- matched_skills: skills/technologies the candidate ALREADY HAS (in the resume above) that are relevant to ${targetRole}.
+- missing_skills: ONLY skills that are required for ${targetRole} and are NOT mentioned anywhere in the resume. Never list something the resume already contains.
+- Give a learning_roadmap entry (resources + practice_projects, 2-3 each) for each of the top 4-6 missing skills.
+- The timeline must be a personalized 30-60-90 day plan (3-4 items each).
+- Include 3-4 recommended_projects and certifications aligned with ${targetRole}.
+- overall_readiness_score is a percentage string like "72%".
+
+Return STRICT JSON only, in exactly this shape:
+{
+  "skill_gap_analysis": {"matched_skills": ["React"], "missing_skills": ["Docker"]},
+  "learning_roadmap": [{"skill": "Docker", "why_needed": "reason", "resources": ["resource"], "practice_projects": ["project"], "severity": "high"}],
+  "recommended_projects": ["project"],
+  "certifications": ["certification"],
+  "timeline_plan": {"30_days": ["task"], "60_days": ["task"], "90_days": ["task"]},
+  "overall_readiness_score": "72%"
+}`;
 
   const rawText = await generateGroqJsonContent({ prompt });
   const parsed = safeJsonParse(rawText);
@@ -310,5 +384,23 @@ Rules:
     throw new Error("Groq returned non-JSON content.");
   }
 
-  return normalizeRoadmapResponse(parsed, parsedResumeData);
+  const result = normalizeRoadmapResponse(parsed, parsedResumeData);
+
+  // Safety net: drop "missing" skills that the resume text clearly contains.
+  if (resumeText) {
+    const haystack = resumeText.toLowerCase();
+    const inResume = (skill: string) => {
+      const key = skill.toLowerCase().trim();
+      return key.length > 1 && haystack.includes(key);
+    };
+    const wronglyMissing = result.skill_gap_analysis.missing_skills.filter(inResume);
+    result.skill_gap_analysis.missing_skills = result.skill_gap_analysis.missing_skills.filter((s) => !inResume(s));
+    result.skill_gap_analysis.matched_skills = dedupeCaseInsensitive([
+      ...result.skill_gap_analysis.matched_skills,
+      ...wronglyMissing,
+    ]);
+    result.learning_roadmap = result.learning_roadmap.filter((item) => !inResume(item.skill));
+  }
+
+  return result;
 }
