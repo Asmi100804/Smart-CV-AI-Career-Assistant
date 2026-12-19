@@ -1,7 +1,7 @@
 import OpenAI from "openai";
 
-export const DEFAULT_GROQ_MODEL = process.env.GROQ_MODEL || "llama-3.1-8b-instant";
-export const FALLBACK_GROQ_MODEL = "llama-4-scout-17b-16e-instruct";
+export const DEFAULT_GROQ_MODEL = process.env.GROQ_MODEL || "openai/gpt-oss-20b";
+export const FALLBACK_GROQ_MODEL = "openai/gpt-oss-120b";
 
 const getGroqApiKey = () => {
   const apiKey = process.env.GROQ_API_KEY;
