@@ -42,6 +42,7 @@ const Resume = () => {
       const generatedRoadmap = await requestCareerRoadmap({
         parsedResumeData: resume.parsedResumeData,
         targetRole: resume.jobTitle || "General Software Role",
+        resumeText: resume.extractedText,
       });
       setRoadmap(generatedRoadmap);
     } catch (error: any) {

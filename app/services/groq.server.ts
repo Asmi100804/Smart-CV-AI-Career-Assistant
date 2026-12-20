@@ -1,7 +1,7 @@
 import OpenAI from "openai";
 
-export const DEFAULT_GROQ_MODEL = process.env.GROQ_MODEL || "llama-3.1-8b-instant";
-export const FALLBACK_GROQ_MODEL = "llama-4-scout-17b-16e-instruct";
+export const DEFAULT_GROQ_MODEL = process.env.GROQ_MODEL || "openai/gpt-oss-20b";
+export const FALLBACK_GROQ_MODEL = "openai/gpt-oss-120b";
 
 const getGroqApiKey = () => {
   const apiKey = process.env.GROQ_API_KEY;
@@ -49,7 +49,11 @@ export async function generateGroqJsonContent({
           model,
           messages: [{ role: "user", content: prompt }],
           response_format: { type: "json_object" },
-        });
+          temperature: 0.3,
+          // reasoning tokens count toward this limit, so keep it generous or the JSON gets cut off
+          max_completion_tokens: 8000,
+          reasoning_effort: "low",
+        } as any);
 
         const content = response.choices[0]?.message?.content?.trim();
         if (!content) {
